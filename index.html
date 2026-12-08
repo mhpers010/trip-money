@@ -59,6 +59,11 @@ textarea{min-height:90px;resize:vertical}
 .linkbtns{display:flex;gap:14px;margin-top:8px}
 .linkbtn{background:none;border:0;color:var(--acc);font:inherit;font-size:13px;font-weight:600;padding:0;cursor:pointer}
 .hint{font-size:13px;color:var(--ink2);margin-top:6px;min-height:1em}
+.cust{display:grid;grid-template-columns:1fr 140px;gap:8px;align-items:center;margin-bottom:8px}
+.cust span{font-size:15px}
+.cust input{padding:9px 10px}
+.amt input.auto{color:var(--ink2);font-style:italic}
+.hint.okc{color:var(--good);font-weight:600}.hint.badc{color:var(--bad);font-weight:600}
 .warn{background:var(--warn-bg);color:var(--warn);font-size:13px;border-radius:10px;padding:10px 12px;margin-top:10px}
 .err{background:var(--bad-bg);color:var(--bad)}
 .ok{background:var(--good-bg);color:var(--good)}
@@ -141,6 +146,7 @@ let S = load();          // {code, trip:{code,name,rate,members}, me, pin, expen
 let view = S ? 'add' : 'start';
 let joinData = null;     // {trip, members} while choosing a name
 let editId = null, openId = null, listFilter = 'all';
+let autoField = null;    // which amount box ('jpy' or 'rm') was filled in automatically from the other
 let syncing = false, syncErr = '', busy = false, installEvt = null;
 
 /* ---------- storage ---------- */
@@ -193,9 +199,22 @@ function moneySub(b){
   if(!rate()) return '';
   return '≈ ' + fmt(b.est * rate(), 'JPY');
 }
-function myPart(e){
-  if(e.type === 'personal') return e.by === S.me ? 1 : 0;
-  return e.among.includes(S.me) ? 1 / e.among.length : 0;
+function partOf(e, who){
+  if(e.type === 'personal') return e.by === who ? 1 : 0;
+  if(e.splitMode === 'custom' && e.custom){
+    const tot = Object.values(e.custom).reduce((s, v) => s + v, 0);
+    return tot ? (e.custom[who] || 0) / tot : 0;
+  }
+  return e.among.includes(who) ? 1 / e.among.length : 0;
+}
+const myPart = e => partOf(e, S.me);
+/* unequal split stored as text, e.g. "JPY: Aina=3000; Ben=6000" */
+function splitText(cur, amounts){ return cur + ': ' + Object.entries(amounts).map(([n, v]) => n + '=' + v).join('; '); }
+function parseSplit(s){
+  const m = String(s || '').match(/^\s*(JPY|RM)\s*:\s*(.*)$/); if(!m) return null;
+  const amounts = {};
+  m[2].split(';').forEach(p => { const i = p.lastIndexOf('='); if(i > 0){ const n = p.slice(0, i).trim(), v = +p.slice(i + 1); if(n && v > 0) amounts[n] = v; } });
+  return Object.keys(amounts).length ? {cur:m[1], amounts} : null;
 }
 function amtMain(e, f){
   f = f ?? 1;
@@ -310,12 +329,16 @@ async function api(action, body){
   }finally{ clearTimeout(tm); }
 }
 function toRow(e){
+  const custom = e.type === 'group' && e.splitMode === 'custom';
   return {id:e.id, date:e.date, description:e.desc, category:e.cat, type:e.type, paid_by:e.payer, split_among:e.among,
+    split_mode:e.type === 'group' ? (custom ? 'custom' : 'equal') : '', split_amounts:custom ? splitText(e.splitCur, e.custom) : '',
     amount_jpy:e.jpy ?? '', amount_rm:e.rm ?? '', method:e.method, note:e.note};
 }
 function fromRow(r){
+  const sp = r.split_mode === 'custom' ? parseSplit(r.split_amounts) : null;
   return {id:String(r.id), date:String(r.date), desc:String(r.description ?? ''), cat:String(r.category || 'Other'), type:r.type === 'group' ? 'group' : 'personal',
     payer:String(r.paid_by ?? ''), among:(Array.isArray(r.split_among) ? r.split_among : String(r.split_among ?? '').split(',')).map(s => String(s).trim()).filter(Boolean),
+    splitMode:sp ? 'custom' : 'equal', splitCur:sp ? sp.cur : null, custom:sp ? sp.amounts : null,
     jpy:numOrNull(r.amount_jpy), rm:numOrNull(r.amount_rm), method:String(r.method ?? ''), note:String(r.note ?? ''),
     by:String(r.logged_by ?? S.me), created:+r.created_at || Date.now(), updated:+r.updated_at || Date.now()};
 }
@@ -519,16 +542,17 @@ async function doInstall(){ if(!installEvt) return; installEvt.prompt(); try{ aw
 function viewAdd(){
   const t = S.trip;
   const e = editId ? S.expenses.find(x => x.id === editId) : null;
-  const d = e || {date:today(), desc:'', jpy:null, rm:null, cat:'Food', type:S.prefs.type || 'group', payer:S.me, among:[...t.members], method:'Cash', note:''};
+  const d = e || {date:today(), desc:'', jpy:null, rm:null, cat:'Food', type:S.prefs.type || 'group', payer:S.me, among:[], splitMode:'equal', custom:null, splitCur:null, method:'Cash', note:''};
   const segBtns = (id, opts, val) => `<div class="seg" id="${id}">${opts.map(([v, l]) => `<button type="button" data-v="${v}" class="${v === val ? 'on' : ''}" onclick="seg(this)">${l}</button>`).join('')}</div>`;
+  autoField = null;
   return `
   ${e ? '' : inAppBanner() + homeTip()}
   <h2>${e ? 'Edit expense' : 'Add expense'}</h2>
   <div class="card">
-    <label>Amount — fill yen, RM, or both</label>
+    <label>Amount — type yen or RM${rate() ? ', the other fills itself' : ''}</label>
     <div class="amts">
-      <div class="amt jp"><span>¥</span><input id="fJpy" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${d.jpy ?? ''}" oninput="preview()"></div>
-      <div class="amt"><span>RM</span><input id="fRm" type="number" inputmode="decimal" step="any" min="0" placeholder="0.00" value="${d.rm ?? ''}" oninput="preview()"></div>
+      <div class="amt jp"><span>¥</span><input id="fJpy" type="number" inputmode="decimal" step="any" min="0" placeholder="0" value="${d.jpy ?? ''}" oninput="amtInput('jpy')"></div>
+      <div class="amt"><span>RM</span><input id="fRm" type="number" inputmode="decimal" step="any" min="0" placeholder="0.00" value="${d.rm ?? ''}" oninput="amtInput('rm')"></div>
     </div>
     <div class="hint" id="pvConv"></div>
 
@@ -547,9 +571,19 @@ function viewAdd(){
       <label>Who paid?</label>
       <select id="fPayer" onchange="preview()">${t.members.map(m => `<option ${m === d.payer ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
       <div id="payerWarn" class="warn hidden"></div>
-      <label>Shared equally by</label>
-      <div class="chips">${t.members.map((m, i) => `<label class="chip ${d.among.includes(m) ? 'on' : ''}"><input type="checkbox" class="mchk" data-i="${i}" ${d.among.includes(m) ? 'checked' : ''} onchange="this.parentElement.classList.toggle('on',this.checked);preview()">${esc(m)}</label>`).join('')}</div>
-      <div class="linkbtns"><button type="button" class="linkbtn" onclick="setAll(true)">Everyone</button><button type="button" class="linkbtn" onclick="setAll(false)">Clear</button></div>
+      <label>How to split?</label>
+      ${segBtns('fSplit', [['equal','Equal split'],['custom','Unequal split']], d.splitMode || 'equal')}
+      <div id="eqBox">
+        <label>Shared equally by</label>
+        <div class="chips">${t.members.map((m, i) => { const on = d.splitMode !== 'custom' && d.among.includes(m); return `<label class="chip ${on ? 'on' : ''}"><input type="checkbox" class="mchk" data-i="${i}" ${on ? 'checked' : ''} onchange="this.parentElement.classList.toggle('on',this.checked);preview()">${esc(m)}</label>`; }).join('')}</div>
+        <div class="linkbtns"><button type="button" class="linkbtn" onclick="setAll(true)">Select everyone</button><button type="button" class="linkbtn" onclick="setAll(false)">Clear</button></div>
+      </div>
+      <div id="cuBox">
+        <div class="split" style="margin:14px 0 6px"><span style="font-size:13px;font-weight:600;color:var(--ink2)">How much each person owes</span>
+          <div class="seg" id="fSplitCur" style="flex:0 0 auto">${[['JPY','¥'],['RM','RM']].map(([v, l]) => `<button type="button" data-v="${v}" class="${v === (d.splitCur || 'JPY') ? 'on' : ''}" onclick="seg(this)">${l}</button>`).join('')}</div></div>
+        ${t.members.map((m, i) => `<div class="cust"><span>${esc(m)}</span><input type="number" inputmode="decimal" step="any" min="0" class="mcus" data-i="${i}" placeholder="0" value="${d.splitMode === 'custom' && d.custom && d.custom[m] ? d.custom[m] : ''}" oninput="preview()"></div>`).join('')}
+        <div class="hint">Leave blank for people who don't pay anything.</div>
+      </div>
       <div class="hint" id="pvSplit"></div>
     </div>
 
@@ -569,42 +603,82 @@ function viewAdd(){
 function seg(b){ [...b.parentElement.children].forEach(x => x.classList.toggle('on', x === b)); if($('fJpy')) preview(); }
 function getSeg(id){ const b = document.querySelector('#' + id + ' .on'); return b ? b.dataset.v : null; }
 function setAll(v){ document.querySelectorAll('.mchk').forEach(c => { c.checked = v; c.parentElement.classList.toggle('on', v); }); preview(); }
+/* Typing in one amount box fills the other from the trip rate.
+   Typing over the filled-in box keeps both as real numbers (e.g. the RM your card actually charged). */
+function amtInput(src){
+  const r = rate(), other = src === 'jpy' ? 'rm' : 'jpy';
+  const sEl = src === 'jpy' ? $('fJpy') : $('fRm'), oEl = other === 'jpy' ? $('fJpy') : $('fRm');
+  if(autoField === src){ autoField = null; sEl.classList.remove('auto'); }
+  else if(r && (autoField === other || oEl.value === '')){
+    const v = numOrNull(sEl.value);
+    if(v){ oEl.value = other === 'rm' ? (v / r).toFixed(2) : String(Math.round(v * r)); autoField = other; oEl.classList.add('auto'); }
+    else { oEl.value = ''; autoField = null; oEl.classList.remove('auto'); }
+    if(other === 'jpy' && getSeg('fSplitCur') !== 'RM' && v) seg(document.querySelector('#fSplitCur [data-v="RM"]'));
+    if(other === 'rm' && getSeg('fSplitCur') !== 'JPY' && v) seg(document.querySelector('#fSplitCur [data-v="JPY"]'));
+  }
+  preview();
+}
 function preview(){
-  const type = getSeg('fType');
+  const type = getSeg('fType'), split = getSeg('fSplit');
   $('grpBox').classList.toggle('hidden', type !== 'group');
+  $('eqBox').classList.toggle('hidden', split !== 'equal');
+  $('cuBox').classList.toggle('hidden', split !== 'custom');
   const jpy = numOrNull($('fJpy').value), rm = numOrNull($('fRm').value), r = rate();
   let c = '';
-  if(jpy && rm) c = `Using your real numbers: ¥ for yen totals, RM for ringgit totals (works out at 1 RM = ${(jpy / rm).toFixed(2)} yen).`;
-  else if(r && jpy) c = '≈ ' + fmt(jpy / r, 'RM') + ' (estimate)';
-  else if(r && rm) c = '≈ ' + fmt(rm * r, 'JPY') + ' (estimate)';
+  if(autoField && (jpy || rm)) c = `${autoField === 'rm' ? 'RM' : '¥'} worked out at 1 RM = ${r} yen. Type over it if your card charged a different amount.`;
+  else if(jpy && rm) c = `Both amounts saved as you typed them (works out at 1 RM = ${(jpy / rm).toFixed(2)} yen).`;
+  else if(!r && (jpy || rm)) c = 'Tip: the organiser can set a rate on the Trip tab so the other currency fills in by itself.';
   $('pvConv').textContent = c;
   const w = $('payerWarn'), payer = $('fPayer').value;
   if(type === 'group' && payer !== S.me && !editId){
     w.textContent = `Usually ${payer} logs what ${payer} paid. Only add this if they won't.`;
     w.classList.remove('hidden');
   } else w.classList.add('hidden');
-  let s = '';
-  const n = document.querySelectorAll('.mchk:checked').length;
-  if(type === 'group' && n && (jpy || rm)){
-    const e = {jpy, rm};
-    s = `${n} ${n > 1 ? 'people' : 'person'} · ${amtMain(e, 1 / n)} each${jpy && rm ? ' / ' + fmt(rm / n, 'RM') : ''}`;
+  let s = '', cls = '';
+  if(type === 'group' && split === 'equal'){
+    const n = document.querySelectorAll('.mchk:checked').length;
+    if(n && (jpy || rm)) s = `${n} ${n > 1 ? 'people' : 'person'} · ${amtMain({jpy, rm}, 1 / n)} each${jpy && rm ? ' / ' + fmt(rm / n, 'RM') : ''}`;
+    else if(!n) s = 'Tap the people who share this.';
+  } else if(type === 'group' && split === 'custom'){
+    const cur = getSeg('fSplitCur'), total = cur === 'JPY' ? jpy : rm;
+    let sum = 0; document.querySelectorAll('.mcus').forEach(x => sum += numOrNull(x.value) || 0);
+    if(!total) s = `Enter the total in ${cur === 'JPY' ? 'yen' : 'RM'} above first.`;
+    else {
+      const left = total - sum;
+      if(Math.abs(left) <= tolCur(cur)){ s = `✓ Adds up to ${fmt(total, cur)}`; cls = 'okc'; }
+      else if(left > 0) s = `${fmt(sum, cur)} of ${fmt(total, cur)} assigned · ${fmt(left, cur)} left`;
+      else { s = `${fmt(-left, cur)} too much (total is ${fmt(total, cur)})`; cls = 'badc'; }
+    }
   }
-  $('pvSplit').textContent = s;
+  const ps = $('pvSplit'); ps.textContent = s; ps.className = 'hint ' + cls;
   $('formErr').classList.add('hidden');
 }
+const tolCur = cur => cur === 'JPY' ? 1 : 0.011;
 function saveExpense(){
   const fe = $('formErr'); const err = m => { fe.textContent = m; fe.classList.remove('hidden'); };
   const jpy = numOrNull($('fJpy').value), rm = numOrNull($('fRm').value);
   if(!jpy && !rm) return err('Enter the amount in yen or RM (or both)');
   const type = getSeg('fType'), t = S.trip, date = $('fDate').value || today();
-  let payer = S.me, among = [S.me];
+  let payer = S.me, among = [S.me], splitMode = 'equal', custom = null, splitCur = null;
   if(type === 'group'){
     payer = $('fPayer').value;
-    among = []; document.querySelectorAll('.mchk').forEach(c => { if(c.checked) among.push(t.members[+c.dataset.i]); });
-    if(!among.length) return err('Pick who shares this');
+    splitMode = getSeg('fSplit');
+    if(splitMode === 'equal'){
+      among = []; document.querySelectorAll('.mchk').forEach(c => { if(c.checked) among.push(t.members[+c.dataset.i]); });
+      if(!among.length) return err('Tap the people who share this');
+    } else {
+      splitCur = getSeg('fSplitCur');
+      const total = splitCur === 'JPY' ? jpy : rm;
+      if(!total) return err(`Enter the total in ${splitCur === 'JPY' ? 'yen' : 'RM'}, or switch the split to ${splitCur === 'JPY' ? 'RM' : '¥'}`);
+      custom = {}; let sum = 0;
+      document.querySelectorAll('.mcus').forEach(x => { const v = numOrNull(x.value); if(v){ custom[t.members[+x.dataset.i]] = splitCur === 'JPY' ? Math.round(v) : Math.round(v * 100) / 100; sum += v; } });
+      among = Object.keys(custom);
+      if(!among.length) return err('Enter how much each person owes');
+      if(Math.abs(sum - total) > tolCur(splitCur)) return err(`The amounts add up to ${fmt(sum, splitCur)} but the total is ${fmt(total, splitCur)}`);
+    }
   }
   const cat = $('fCat').value;
-  const e = {id:editId || uid(), date, desc:$('fDesc').value.trim() || cat, cat, type, payer, among, jpy, rm,
+  const e = {id:editId || uid(), date, desc:$('fDesc').value.trim() || cat, cat, type, payer, among, splitMode, custom, splitCur, jpy, rm,
              method:getSeg('fMethod'), note:$('fNote').value.trim()};
   if(type === 'group' && !editId){
     const dup = S.expenses.find(x => x.type === 'group' && x.date === date && x.by !== S.me && ((jpy && x.jpy === jpy) || (rm && x.rm === rm)));
@@ -630,7 +704,7 @@ function viewList(){
     if(e.date !== day){ if(day) html += '</div>'; day = e.date; first = true; html += `<div class="daylbl">${prettyDate(day)}</div><div class="card">`; }
     const f = myPart(e);
     const meta = e.type === 'group'
-      ? `${e.payer === S.me ? 'You' : esc(e.payer)} paid · ${e.among.length === t_members() ? 'everyone' : e.among.length + ' people'}${f ? ' · your share ' + amtMain(e, f) : ''}`
+      ? `${e.payer === S.me ? 'You' : esc(e.payer)} paid · ${e.splitMode === 'custom' ? 'unequal split' : e.among.length === t_members() ? 'everyone' : e.among.length + ' people'}${f ? ' · your share ' + amtMain(e, f) : ''}`
       : esc(e.cat);
     html += `<div class="item ${first ? 'first' : ''}" onclick="openId=openId==='${e.id}'?null:'${e.id}';render()">
       <div class="l"><div class="d">${esc(e.desc)}</div><div class="m"><span class="badge ${e.type === 'group' ? 'b-g' : 'b-p'}">${e.type === 'group' ? 'GROUP' : 'ME'}</span>${pend.has(e.id) ? '<span class="badge b-w">NOT UPLOADED</span>' : ''}${meta}</div></div>
@@ -638,7 +712,7 @@ function viewList(){
     first = false;
     if(openId === e.id){
       const mine = e.by === S.me;
-      html += `<div style="padding:0 0 12px"><div class="muted">${e.type === 'group' ? 'Shared by ' + e.among.map(esc).join(', ') + '<br>' : ''}${esc(e.cat)}${e.method ? ' · ' + esc(e.method) : ''} · logged by ${mine ? 'you' : esc(e.by)}${e.note ? '<br>' + esc(e.note) : ''}</div>
+      html += `<div style="padding:0 0 12px"><div class="muted">${e.type === 'group' ? (e.splitMode === 'custom' && e.custom ? 'Owed: ' + Object.entries(e.custom).map(([m, v]) => esc(m) + ' ' + fmt(v, e.splitCur)).join(' · ') : 'Shared equally by ' + e.among.map(esc).join(', ')) + '<br>' : ''}${esc(e.cat)}${e.method ? ' · ' + esc(e.method) : ''} · logged by ${mine ? 'you' : esc(e.by)}${e.note ? '<br>' + esc(e.note) : ''}</div>
         ${mine ? `<div class="actions"><button onclick="editId='${e.id}';view='add';render();scrollTo(0,0)">Edit</button><button class="del" onclick="delExpense('${e.id}')">Delete</button></div>`
                : `<div class="muted" style="margin-top:6px">Only ${esc(e.by)} can change this.</div>`}</div>`;
     }
@@ -696,7 +770,7 @@ function exportCSV(){
   const line = a => a.map(v => { v = String(v ?? ''); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(',');
   const rows = S.expenses.slice().sort((a, b) => a.date.localeCompare(b.date)).map(e => {
     const f = myPart(e);
-    return [e.date, e.desc, e.cat, e.type, e.payer, e.among.join('; '), e.jpy ?? '', e.rm ?? '',
+    return [e.date, e.desc, e.cat, e.type, e.payer, e.splitMode === 'custom' && e.custom ? splitText(e.splitCur, e.custom) : e.among.join('; '), e.jpy ?? '', e.rm ?? '',
       e.jpy != null && f ? Math.round(e.jpy * f) : '', e.rm != null && f ? (e.rm * f).toFixed(2) : '', e.method, e.note, e.by];
   });
   const text = '﻿' + [H].concat(rows).map(line).join('\n'), name = `${slug(S.trip.name)}_${slug(S.me)}_${today()}.csv`;
