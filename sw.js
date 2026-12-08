@@ -1,5 +1,5 @@
 // Keeps the tracker opening with no signal. Bump VERSION when you upload new files.
-const VERSION = 'trip-money-v2.1';
+const VERSION = 'trip-money-v3.1';
 const ASSETS = ['./', './index.html', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
